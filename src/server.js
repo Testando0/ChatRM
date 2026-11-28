@@ -176,16 +176,36 @@ app.post('/v1/conversations', requireAuth, async (req, res) => {
   const title = kind === 'group' ? cleanText(req.body?.title, 120) : null;
   const requestedMembers = Array.isArray(req.body?.memberUsernames) ? req.body.memberUsernames : [];
   if (kind === 'group' && !title) return res.status(400).json({ error: 'group_title_required' });
+  const owner = await userById(req.userId);
+  if (!owner) return res.status(401).json({ error: 'user_not_found' });
+  const usernames = [...new Set([
+    ...(kind === 'private' ? requestedMembers.slice(0, 1) : requestedMembers),
+    owner.username,
+  ])].map((value) => String(value).trim().toLowerCase()).filter(Boolean);
+  if (kind === 'private' && usernames.length !== 2) return res.status(400).json({ error: 'private_chat_needs_one_member' });
+  if (kind === 'private' && usernames[0] === usernames[1]) return res.status(400).json({ error: 'cannot_chat_with_self' });
+  const members = await pool.query('SELECT id, username FROM users WHERE username = ANY($1::text[])', [usernames]);
+  if (members.rowCount !== usernames.length) return res.status(404).json({ error: 'member_not_found' });
+  if (kind === 'private') {
+    const existing = await pool.query(
+      `SELECT c.id
+         FROM conversations c
+         JOIN conversation_members cm ON cm.conversation_id = c.id
+        WHERE c.kind = 'private' AND cm.user_id = ANY($1::uuid[])
+        GROUP BY c.id
+       HAVING COUNT(*) = 2 AND COUNT(DISTINCT cm.user_id) = 2`,
+      [members.rows.map((member) => member.id)],
+    );
+    if (existing.rows[0]) {
+      return res.json({ conversation: conversationJson(await conversationForUser(req.userId, existing.rows[0].id)) });
+    }
+  }
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
     const conversation = await client.query(
       'INSERT INTO conversations (kind, title, created_by) VALUES ($1, $2, $3) RETURNING *', [kind, title, req.userId]);
     const conversationId = conversation.rows[0].id;
-    const usernames = [...new Set([...(kind === 'private' ? requestedMembers.slice(0, 1) : requestedMembers), (await userById(req.userId)).username])].map((v) => String(v).toLowerCase());
-    if (kind === 'private' && usernames.length !== 2) return res.status(400).json({ error: 'private_chat_needs_one_member' });
-    const members = await client.query('SELECT id, username FROM users WHERE username = ANY($1::text[])', [usernames]);
-    if (members.rowCount !== usernames.length) return res.status(404).json({ error: 'member_not_found' });
     for (const member of members.rows) await client.query('INSERT INTO conversation_members (conversation_id, user_id, role) VALUES ($1, $2, $3)', [conversationId, member.id, member.id === req.userId ? 'owner' : 'member']);
     await client.query('COMMIT');
     res.status(201).json({ conversation: conversationJson(await conversationForUser(req.userId, conversationId)) });
