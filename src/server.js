@@ -43,7 +43,9 @@ app.use(express.json({ limit: '64kb' }));
 const socketsByUser = new Map();
 const id = () => crypto.randomUUID();
 const cleanText = (value, max) => String(value ?? '').trim().slice(0, max);
-const publicUser = (row) => ({ id: row.id, username: row.username, displayName: row.display_name });
+const AVATAR_KEYS = new Set(['astronaut.png', 'fada-roxa.png', 'fantasminha-bruxinha.png', 'fox.png', 'frog.png', 'lion.png', 'octopus.png', 'owl.png', 'star-cloud.png', 'tiger.png', 'unicorn.png', 'whale.png']);
+const avatarKey = (value) => AVATAR_KEYS.has(String(value || '')) ? String(value) : 'astronaut.png';
+const publicUser = (row) => ({ id: row.id, username: row.username, displayName: row.display_name, avatarKey: avatarKey(row.avatar_key) });
 const tokenFor = (user) => jwt.sign({ sub: user.id, username: user.username }, JWT_SECRET, { expiresIn: '30d' });
 
 function authFromRequest(req) {
@@ -60,7 +62,7 @@ function requireAuth(req, res, next) {
 }
 
 async function userById(userId) {
-  const { rows } = await pool.query('SELECT id, username, display_name FROM users WHERE id = $1', [userId]);
+  const { rows } = await pool.query('SELECT id, username, display_name, avatar_key FROM users WHERE id = $1', [userId]);
   return rows[0] || null;
 }
 
@@ -78,7 +80,7 @@ async function conversationForUser(userId, conversationId) {
             (SELECT json_build_object('body', lm.body, 'track', lm.track, 'senderUsername', lu.username)
                FROM messages lm JOIN users lu ON lu.id = lm.sender_id
               WHERE lm.conversation_id = c.id ORDER BY lm.created_at DESC, lm.id DESC LIMIT 1) AS last_message,
-            COALESCE(json_agg(json_build_object('id', u.id, 'username', u.username, 'displayName', u.display_name, 'role', cm.role))
+            COALESCE(json_agg(json_build_object('id', u.id, 'username', u.username, 'displayName', u.display_name, 'avatarKey', u.avatar_key, 'role', cm.role))
               FILTER (WHERE u.id IS NOT NULL), '[]') AS members
        FROM conversations c
        JOIN conversation_members mine ON mine.conversation_id = c.id AND mine.user_id = $1
@@ -90,19 +92,19 @@ async function conversationForUser(userId, conversationId) {
 }
 
 function conversationJson(row) {
-  return { id: row.id, kind: row.kind, title: row.title, createdBy: row.created_by, createdAt: row.created_at, members: row.members || [], lastMessage: row.last_message || null };
+  return { id: row.id, kind: row.kind, title: row.title, createdBy: row.created_by, createdAt: row.created_at, members: (row.members || []).map((member) => ({ ...member, avatarKey: avatarKey(member.avatarKey) })), lastMessage: row.last_message || null };
 }
 
 async function messageRow(messageId) {
   const { rows } = await pool.query(
     `SELECT m.id, m.conversation_id, m.sender_id, m.body, m.track, m.created_at,
-            u.username, u.display_name
+            u.username, u.display_name, u.avatar_key
        FROM messages m JOIN users u ON u.id = m.sender_id WHERE m.id = $1`, [messageId]);
   return rows[0];
 }
 
 function messageJson(row) {
-  return { id: row.id, conversationId: row.conversation_id, sender: { id: row.sender_id, username: row.username, displayName: row.display_name }, body: row.body, track: row.track, createdAt: row.created_at };
+  return { id: row.id, conversationId: row.conversation_id, sender: { id: row.sender_id, username: row.username, displayName: row.display_name, avatarKey: avatarKey(row.avatar_key) }, body: row.body, track: row.track, createdAt: row.created_at };
 }
 
 function sendSocket(userId, payload) {
@@ -139,14 +141,15 @@ app.get('/v1/auth/neon/verify', async (req, res) => {
 app.post('/v1/auth/register', async (req, res) => {
   const username = cleanText(req.body?.username, 40).toLowerCase();
   const displayName = cleanText(req.body?.displayName || username, 80);
+  const selectedAvatar = avatarKey(req.body?.avatarKey);
   const password = String(req.body?.password || '');
   if (!/^[a-z0-9_.-]{3,40}$/.test(username)) return res.status(400).json({ error: 'invalid_username' });
   if (password.length < 8 || password.length > 128) return res.status(400).json({ error: 'invalid_password' });
   try {
     const hash = await bcrypt.hash(password, 12);
     const { rows } = await pool.query(
-      'INSERT INTO users (username, display_name, password_hash) VALUES ($1, $2, $3) RETURNING id, username, display_name',
-      [username, displayName || username, hash],
+      'INSERT INTO users (username, display_name, password_hash, avatar_key) VALUES ($1, $2, $3, $4) RETURNING id, username, display_name, avatar_key',
+      [username, displayName || username, hash, selectedAvatar],
     );
     const user = publicUser(rows[0]);
     res.status(201).json({ token: tokenFor(user), user });
@@ -169,6 +172,13 @@ app.get('/v1/me', requireAuth, async (req, res) => {
   const user = await userById(req.userId);
   if (!user) return res.status(401).json({ error: 'user_not_found' });
   res.json({ user: publicUser(user) });
+});
+
+app.patch('/v1/me', requireAuth, async (req, res) => {
+  const selectedAvatar = avatarKey(req.body?.avatarKey);
+  const { rows } = await pool.query('UPDATE users SET avatar_key = $1 WHERE id = $2 RETURNING id, username, display_name, avatar_key', [selectedAvatar, req.userId]);
+  if (!rows[0]) return res.status(404).json({ error: 'user_not_found' });
+  res.json({ user: publicUser(rows[0]) });
 });
 
 app.post('/v1/conversations', requireAuth, async (req, res) => {
@@ -220,7 +230,7 @@ app.get('/v1/conversations', requireAuth, async (req, res) => {
           FROM messages lm JOIN users lu ON lu.id = lm.sender_id
          WHERE lm.conversation_id = c.id ORDER BY lm.created_at DESC, lm.id DESC LIMIT 1) AS last_message,
        (SELECT max(created_at) FROM messages m WHERE m.conversation_id = c.id) AS last_message_at,
-       COALESCE((SELECT json_agg(json_build_object('id', u.id, 'username', u.username, 'displayName', u.display_name, 'role', cm2.role)) FROM conversation_members cm2 JOIN users u ON u.id = cm2.user_id WHERE cm2.conversation_id = c.id), '[]') AS members
+       COALESCE((SELECT json_agg(json_build_object('id', u.id, 'username', u.username, 'displayName', u.display_name, 'avatarKey', u.avatar_key, 'role', cm2.role)) FROM conversation_members cm2 JOIN users u ON u.id = cm2.user_id WHERE cm2.conversation_id = c.id), '[]') AS members
       FROM conversations c JOIN conversation_members cm ON cm.conversation_id = c.id
      WHERE cm.user_id = $1 ORDER BY COALESCE((SELECT max(created_at) FROM messages m WHERE m.conversation_id = c.id), c.created_at) DESC`, [req.userId]);
   res.json({ conversations: rows.map(conversationJson) });
@@ -232,7 +242,7 @@ app.post('/v1/conversations/:conversationId/members', requireAuth, async (req, r
   if (!conversation) return res.status(404).json({ error: 'conversation_not_found' });
   if (conversation.kind !== 'group') return res.status(400).json({ error: 'private_conversation_cannot_add_members' });
   const username = cleanText(req.body?.username, 40).toLowerCase();
-  const member = (await pool.query('SELECT id, username, display_name FROM users WHERE username = $1', [username])).rows[0];
+  const member = (await pool.query('SELECT id, username, display_name, avatar_key FROM users WHERE username = $1', [username])).rows[0];
   if (!member) return res.status(404).json({ error: 'member_not_found' });
   try {
     await pool.query('INSERT INTO conversation_members (conversation_id, user_id) VALUES ($1, $2)', [conversationId, member.id]);
@@ -247,7 +257,7 @@ app.get('/v1/conversations/:conversationId/messages', requireAuth, async (req, r
   const limit = Math.min(Math.max(Number(req.query.limit || 50), 1), 100);
   const before = req.query.before ? new Date(req.query.before) : new Date('9999-12-31');
   const { rows } = await pool.query(
-    `SELECT m.id, m.conversation_id, m.sender_id, m.body, m.track, m.created_at, u.username, u.display_name
+    `SELECT m.id, m.conversation_id, m.sender_id, m.body, m.track, m.created_at, u.username, u.display_name, u.avatar_key
        FROM messages m JOIN users u ON u.id = m.sender_id
       WHERE m.conversation_id = $1 AND m.created_at < $2 ORDER BY m.created_at DESC LIMIT $3`, [req.params.conversationId, before, limit]);
   res.json({ messages: rows.reverse().map(messageJson) });
@@ -275,6 +285,12 @@ app.post('/v1/assets/upload-url', requireAuth, async (req, res) => {
   }
 });
 
+// Never expose provider/database/socket details to mobile clients. Keep diagnostics server-side.
+app.use((error, req, res, next) => {
+  console.error('Unhandled chat request error', error);
+  if (res.headersSent) return next(error);
+  res.status(500).json({ error: 'server_error' });
+});
 const server = http.createServer(app);
 const wss = new WebSocketServer({ noServer: true });
 server.on('upgrade', (request, socket, head) => {

@@ -5,8 +5,11 @@ CREATE TABLE IF NOT EXISTS users (
     username TEXT NOT NULL UNIQUE CHECK (username = lower(username)),
     display_name TEXT NOT NULL CHECK (char_length(display_name) BETWEEN 1 AND 80),
     password_hash TEXT NOT NULL,
+    avatar_key TEXT NOT NULL DEFAULT 'astronaut.png',
     created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+
+ALTER TABLE users ADD COLUMN IF NOT EXISTS avatar_key TEXT NOT NULL DEFAULT 'astronaut.png';
 
 CREATE TABLE IF NOT EXISTS conversations (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
