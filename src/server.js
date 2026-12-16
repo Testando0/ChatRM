@@ -17,6 +17,7 @@ import {
   neonServiceStatus,
   verifyNeonAuthToken,
 } from './neon-services.js';
+import { createTogetherRooms } from './together-rooms.js';
 
 dotenv.config({ path: '.env.local' });
 dotenv.config();
@@ -41,6 +42,7 @@ app.use(cors({ origin: process.env.CORS_ORIGIN?.split(',').map((v) => v.trim()) 
 app.use(express.json({ limit: '64kb' }));
 
 const socketsByUser = new Map();
+const togetherRooms = createTogetherRooms();
 const id = () => crypto.randomUUID();
 const cleanText = (value, max) => String(value ?? '').trim().slice(0, max);
 const publicUser = (row) => ({ id: row.id, username: row.username, displayName: row.display_name });
@@ -276,18 +278,27 @@ app.post('/v1/assets/upload-url', requireAuth, async (req, res) => {
 });
 
 const server = http.createServer(app);
-const wss = new WebSocketServer({ noServer: true });
+const wss = new WebSocketServer({ noServer: true, maxPayload: 256 * 1024 });
 server.on('upgrade', (request, socket, head) => {
   if (new URL(request.url, `http://${request.headers.host}`).pathname !== '/v1/ws') return socket.destroy();
   const token = new URL(request.url, `http://${request.headers.host}`).searchParams.get('token');
   let claims; try { claims = jwt.verify(token || '', JWT_SECRET); } catch { socket.destroy(); return; }
-  wss.handleUpgrade(request, socket, head, (ws) => wss.emit('connection', ws, claims.sub));
+  wss.handleUpgrade(request, socket, head, (ws) => wss.emit('connection', ws, claims.sub, claims.username));
 });
-wss.on('connection', (ws, userId) => {
+wss.on('connection', (ws, userId, displayName) => {
   if (!socketsByUser.has(userId)) socketsByUser.set(userId, new Set());
   socketsByUser.get(userId).add(ws);
   ws.send(JSON.stringify({ type: 'connected' }));
-  ws.on('close', () => { const sockets = socketsByUser.get(userId); sockets?.delete(ws); if (!sockets?.size) socketsByUser.delete(userId); });
+  ws.on('message', (data) => {
+    let message;
+    try { message = JSON.parse(data.toString()); } catch { return; }
+    if (typeof message?.type !== 'string' || !message.type.startsWith('together_')) return;
+    togetherRooms.handleMessage(ws, message, { userId, displayName });
+  });
+  ws.on('close', () => {
+    togetherRooms.leave(ws);
+    const sockets = socketsByUser.get(userId); sockets?.delete(ws); if (!sockets?.size) socketsByUser.delete(userId);
+  });
 });
 
 const schema = await readFile(path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'schema.sql'), 'utf8');

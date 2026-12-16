@@ -8,9 +8,10 @@
     "node": ">=20"
   },
   "scripts": {
-    "build": "node --check src/server.js && node --check src/neon-services.js",
+    "build": "node --check src/server.js && node --check src/neon-services.js && node --check src/together-rooms.js",
     "start": "node src/server.js",
-    "dev": "node --watch src/server.js"
+    "dev": "node --watch src/server.js",
+    "test": "node --test src/together-rooms.test.mjs"
   },
   "dependencies": {
     "@aws-sdk/client-s3": "^3.1174.0",
